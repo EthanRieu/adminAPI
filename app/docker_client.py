@@ -65,3 +65,73 @@ def lire_gere(identifiant):
         "image": detail["Config"]["Image"],
         "state": detail["State"]["Status"],
     }
+
+
+# ---- Écriture (TP4) ---------------------------------------------------------------
+
+LENT = 30  # stop/restart/delete : Docker peut attendre l'arrêt du processus
+
+
+class NomPris(Exception):
+    """Un conteneur porte déjà ce nom."""
+
+
+class DejaDansCetEtat(Exception):
+    """Docker a répondu 304 : le conteneur est déjà démarré (ou déjà arrêté)."""
+
+
+def _appel(methode, chemin, timeout=TIMEOUT, **kwargs):
+    try:
+        return _session.request(methode, _url(chemin), timeout=timeout, **kwargs)
+    except requests.RequestException as e:
+        raise DockerIndisponible(f"API Docker injoignable : {type(e).__name__}") from e
+
+
+def _echec(reponse):
+    return DockerIndisponible(f"l'API Docker a répondu {reponse.status_code}")
+
+
+def creer(nom, image):
+    """Crée le conteneur avec le label, le démarre et renvoie sa représentation."""
+    corps = {"Image": image, "Labels": {ETIQUETTE: "true"}}
+    reponse = _appel("POST", "/containers/create", params={"name": nom}, json=corps)
+    if reponse.status_code == 409:
+        raise NomPris(nom)
+    if reponse.status_code == 404:
+        raise DockerIndisponible(f"image {image} absente de la machine")
+    if reponse.status_code != 201:
+        raise _echec(reponse)
+    identifiant = reponse.json()["Id"]
+    # create ne démarre pas le conteneur : on enchaîne avec start.
+    demarrer(identifiant)
+    # On relit après le démarrage, sinon state vaudrait encore "created".
+    return lire_gere(identifiant)
+
+
+def _changer_etat(identifiant, action):
+    params = {"t": 2} if action == "stop" else None
+    reponse = _appel(
+        "POST", f"/containers/{quote(identifiant, safe='')}/{action}", timeout=LENT, params=params
+    )
+    # raise_for_status() ne lève rien sur un 304 : on le teste explicitement.
+    if reponse.status_code == 304:
+        raise DejaDansCetEtat(identifiant)
+    if reponse.status_code != 204:
+        raise _echec(reponse)
+
+
+def demarrer(identifiant):
+    _changer_etat(identifiant, "start")
+
+
+def arreter(identifiant):
+    _changer_etat(identifiant, "stop")
+
+
+def supprimer(identifiant):
+    """Supprime le conteneur, même s'il tourne."""
+    reponse = _appel(
+        "DELETE", f"/containers/{quote(identifiant, safe='')}", timeout=LENT, params={"force": "true"}
+    )
+    if reponse.status_code not in (204, 404):
+        raise _echec(reponse)
