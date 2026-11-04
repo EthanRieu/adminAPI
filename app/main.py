@@ -1,4 +1,16 @@
-"""Micro-API d'administration des conteneurs Docker étiquetés adminapi.managed=true."""
+"""Micro-API d'administration des conteneurs Docker étiquetés adminapi.managed=true.
+
+Cohérence Docker / NetBox (TP6) : chaque écriture touche deux API sans transaction commune.
+Attitude retenue :
+  - création : on COMPENSE. Si NetBox échoue, le conteneur qu'on vient de créer est
+    supprimé et on répond 502 : pas de conteneur géré sans fiche d'inventaire ;
+  - arrêt, démarrage, suppression : on SIGNALE. Docker fait foi (l'action demandée a eu
+    lieu, la défaire serait pire), on journalise l'écart et on répond 502 pour que
+    l'appelant sache que l'inventaire n'est pas à jour. Les fonctions NetBox sont
+    idempotentes : rejouer l'action, ou un changement d'état ultérieur, corrige l'écart.
+"""
+
+import logging
 
 from typing import Literal
 
@@ -6,9 +18,12 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app import docker_client
+from app import docker_client, netbox_client
 from app.docker_client import DejaDansCetEtat, DockerIndisponible, NomPris
+from app.netbox_client import NetboxIndisponible
 from app.securite import exiger_admin, exiger_token
+
+journal = logging.getLogger("uvicorn.error")
 
 app = FastAPI(
     title="API d'administration de conteneurs",
@@ -47,6 +62,20 @@ ECRITURE = {**LECTURE, 403: {"description": "Token valide mais rôle insuffisant
 def docker_indisponible(request: Request, exc: DockerIndisponible):
     # 502 Bad Gateway : notre API va bien, c'est le service en amont qui ne répond pas.
     return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+@app.exception_handler(NetboxIndisponible)
+def netbox_indisponible(request: Request, exc: NetboxIndisponible):
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+def inventorier(nom, action):
+    """Répercute un changement dans NetBox ; en cas d'échec, journalise puis remonte (502)."""
+    try:
+        action()
+    except NetboxIndisponible as e:
+        journal.error("Incohérence Docker/NetBox pour %s : %s", nom, e)
+        raise
 
 
 @app.get("/health", summary="Vérifie que l'API répond", tags=["supervision"])
@@ -100,9 +129,17 @@ def gere_ou_404(identifiant):
 )
 def creer(demande: ConteneurACreer):
     try:
-        return docker_client.creer(demande.name, demande.image)
+        conteneur = docker_client.creer(demande.name, demande.image)
     except NomPris:
         raise HTTPException(status_code=409, detail=f"Le nom {demande.name} est déjà pris")
+    try:
+        netbox_client.declarer(conteneur["name"], "active")
+    except NetboxIndisponible as e:
+        # Compensation : on défait la création Docker.
+        journal.error("NetBox en échec, création de %s annulée : %s", conteneur["name"], e)
+        docker_client.supprimer(conteneur["id"])
+        raise
+    return conteneur
 
 
 @app.post(
@@ -119,6 +156,7 @@ def arreter(identifiant: str):
         docker_client.arreter(conteneur["id"])
     except DejaDansCetEtat:
         raise HTTPException(status_code=409, detail="Le conteneur est déjà arrêté")
+    inventorier(conteneur["name"], lambda: netbox_client.declarer(conteneur["name"], "offline"))
     return docker_client.lire_gere(conteneur["id"])
 
 
@@ -136,6 +174,7 @@ def demarrer(identifiant: str):
         docker_client.demarrer(conteneur["id"])
     except DejaDansCetEtat:
         raise HTTPException(status_code=409, detail="Le conteneur tourne déjà")
+    inventorier(conteneur["name"], lambda: netbox_client.declarer(conteneur["name"], "active"))
     return docker_client.lire_gere(conteneur["id"])
 
 
@@ -151,4 +190,5 @@ def demarrer(identifiant: str):
 def supprimer(identifiant: str):
     conteneur = gere_ou_404(identifiant)
     docker_client.supprimer(conteneur["id"])
+    inventorier(conteneur["name"], lambda: netbox_client.retirer(conteneur["name"]))
     return Response(status_code=204)
