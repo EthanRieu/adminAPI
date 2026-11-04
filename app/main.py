@@ -2,12 +2,13 @@
 
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app import docker_client
 from app.docker_client import DejaDansCetEtat, DockerIndisponible, NomPris
+from app.securite import exiger_admin, exiger_token
 
 app = FastAPI(
     title="API d'administration de conteneurs",
@@ -37,6 +38,10 @@ class ConteneurACreer(BaseModel):
 INCONNU = "Conteneur inconnu ou non géré par l'API"
 CONFLIT = "Conflit avec l'état actuel"
 
+# Codes d'authentification documentés sur chaque route protégée.
+LECTURE = {401: {"description": "Token absent ou inconnu"}}
+ECRITURE = {**LECTURE, 403: {"description": "Token valide mais rôle insuffisant"}}
+
 
 @app.exception_handler(DockerIndisponible)
 def docker_indisponible(request: Request, exc: DockerIndisponible):
@@ -54,6 +59,8 @@ def sante():
     summary="Liste les conteneurs gérés",
     tags=["conteneurs"],
     response_model=list[Conteneur],
+    dependencies=[Depends(exiger_token)],
+    responses=LECTURE,
 )
 def lister():
     return docker_client.lister_geres()
@@ -64,7 +71,8 @@ def lister():
     summary="Détail d'un conteneur géré",
     tags=["conteneurs"],
     response_model=Conteneur,
-    responses={404: {"description": "Conteneur inconnu ou non géré par l'API"}},
+    dependencies=[Depends(exiger_token)],
+    responses={**LECTURE, 404: {"description": INCONNU}},
 )
 def lire(identifiant: str):
     conteneur = docker_client.lire_gere(identifiant)
@@ -87,7 +95,8 @@ def gere_ou_404(identifiant):
     tags=["conteneurs"],
     status_code=201,
     response_model=Conteneur,
-    responses={409: {"description": CONFLIT}},
+    dependencies=[Depends(exiger_admin)],
+    responses={**ECRITURE, 409: {"description": CONFLIT}},
 )
 def creer(demande: ConteneurACreer):
     try:
@@ -101,7 +110,8 @@ def creer(demande: ConteneurACreer):
     summary="Arrête un conteneur",
     tags=["conteneurs"],
     response_model=Conteneur,
-    responses={404: {"description": INCONNU}, 409: {"description": CONFLIT}},
+    dependencies=[Depends(exiger_admin)],
+    responses={**ECRITURE, 404: {"description": INCONNU}, 409: {"description": CONFLIT}},
 )
 def arreter(identifiant: str):
     conteneur = gere_ou_404(identifiant)
@@ -117,7 +127,8 @@ def arreter(identifiant: str):
     summary="Démarre un conteneur arrêté",
     tags=["conteneurs"],
     response_model=Conteneur,
-    responses={404: {"description": INCONNU}, 409: {"description": CONFLIT}},
+    dependencies=[Depends(exiger_admin)],
+    responses={**ECRITURE, 404: {"description": INCONNU}, 409: {"description": CONFLIT}},
 )
 def demarrer(identifiant: str):
     conteneur = gere_ou_404(identifiant)
@@ -134,7 +145,8 @@ def demarrer(identifiant: str):
     tags=["conteneurs"],
     status_code=204,
     response_class=Response,
-    responses={404: {"description": INCONNU}},
+    dependencies=[Depends(exiger_admin)],
+    responses={**ECRITURE, 404: {"description": INCONNU}},
 )
 def supprimer(identifiant: str):
     conteneur = gere_ou_404(identifiant)
