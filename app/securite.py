@@ -3,7 +3,7 @@
 import os
 import secrets
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 # auto_error=False : sinon HTTPBearer répond lui-même quand le header manque,
@@ -19,8 +19,13 @@ def _jetons():
     }
 
 
+def _secret_webhook():
+    return os.environ["WEBHOOK_SECRET"]
+
+
 # Échec immédiat au démarrage si une variable manque, plutôt qu'un 500 à la première requête.
 _jetons()
+_secret_webhook()
 
 
 def _non_authentifie():
@@ -50,3 +55,12 @@ def exiger_admin(role: str = Depends(exiger_token)) -> str:
     if role != "admin":
         raise HTTPException(status_code=403, detail="Token valide mais rôle insuffisant")
     return role
+
+
+def exiger_secret_webhook(x_webhook_secret: str | None = Header(default=None)) -> None:
+    """Exige le header X-Webhook-Secret. Indépendant des tokens de l'API : l'émetteur
+    d'alertes ne connaît que ce secret, qui ne permet ni de lister ni de supprimer."""
+    if x_webhook_secret is None or not secrets.compare_digest(
+        x_webhook_secret.encode(), _secret_webhook().encode()
+    ):
+        raise HTTPException(status_code=401, detail="Secret de webhook absent ou faux")

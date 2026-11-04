@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from app import docker_client, netbox_client
 from app.docker_client import DejaDansCetEtat, DockerIndisponible, NomPris
 from app.netbox_client import NetboxIndisponible
-from app.securite import exiger_admin, exiger_token
+from app.securite import exiger_admin, exiger_secret_webhook, exiger_token
 
 journal = logging.getLogger("uvicorn.error")
 
@@ -48,6 +48,11 @@ class ConteneurACreer(BaseModel):
     name: str = Field(pattern=MOTIF_NOM, examples=["web1"])
     # Allowlist : toute autre image est refusée en 422 avant d'atteindre Docker.
     image: Literal["nginx:alpine", "redis:alpine", "httpd:alpine"]
+
+
+class Alerte(BaseModel):
+    alert: Literal["container_down"]
+    container: str = Field(pattern=MOTIF_NOM)
 
 
 INCONNU = "Conteneur inconnu ou non géré par l'API"
@@ -192,3 +197,31 @@ def supprimer(identifiant: str):
     docker_client.supprimer(conteneur["id"])
     inventorier(conteneur["name"], lambda: netbox_client.retirer(conteneur["name"]))
     return Response(status_code=204)
+
+
+@app.post(
+    "/webhooks/alerts",
+    summary="Reçoit une alerte et redémarre le conteneur visé",
+    tags=["webhooks"],
+    status_code=202,
+    dependencies=[Depends(exiger_secret_webhook)],
+    responses={
+        401: {"description": "Secret de webhook absent ou faux"},
+        404: {"description": INCONNU},
+    },
+)
+def recevoir_alerte(alerte: Alerte):
+    # Le secret est vérifié (dépendance) avant tout accès à Docker : un appelant
+    # non authentifié n'apprend même pas si le conteneur existe.
+    conteneur = gere_ou_404(alerte.container)
+    if conteneur["state"] == "running":
+        # Idempotent : l'alerte rejouée par le surveillant ne déclenche rien.
+        return {"detail": f"{conteneur['name']} tourne déjà, rien à faire"}
+    try:
+        docker_client.demarrer(conteneur["id"])
+    except DejaDansCetEtat:
+        # Redémarré entre la lecture et l'action (deux alertes simultanées) : rien à faire.
+        return {"detail": f"{conteneur['name']} tourne déjà, rien à faire"}
+    journal.info("Auto-remédiation : %s redémarré", conteneur["name"])
+    inventorier(conteneur["name"], lambda: netbox_client.declarer(conteneur["name"], "active"))
+    return {"detail": f"{conteneur['name']} redémarré"}
