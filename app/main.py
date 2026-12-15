@@ -15,7 +15,7 @@ import logging
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app import docker_client, netbox_client
@@ -24,6 +24,9 @@ from app.netbox_client import NetboxIndisponible
 from app.securite import exiger_admin, exiger_secret_webhook, exiger_token
 
 journal = logging.getLogger("uvicorn.error")
+
+# Redémarrages déclenchés par le webhook depuis le lancement de l'API (counter Prometheus).
+remediations = 0
 
 app = FastAPI(
     title="API d'administration de conteneurs",
@@ -59,7 +62,9 @@ INCONNU = "Conteneur inconnu ou non géré par l'API"
 CONFLIT = "Conflit avec l'état actuel"
 
 # Codes d'authentification documentés sur chaque route protégée.
-LECTURE = {401: {"description": "Token absent ou inconnu"}}
+# 502 : notre API va bien, c'est Docker ou NetBox (en amont) qui ne répond pas.
+AMONT = {502: {"description": "Docker ou NetBox injoignable ou en erreur"}}
+LECTURE = {401: {"description": "Token absent ou inconnu"}, **AMONT}
 ECRITURE = {**LECTURE, 403: {"description": "Token valide mais rôle insuffisant"}}
 
 
@@ -86,6 +91,29 @@ def inventorier(nom, action):
 @app.get("/health", summary="Vérifie que l'API répond", tags=["supervision"])
 def sante():
     return {"status": "ok"}
+
+
+@app.get(
+    "/metrics",
+    summary="Métriques au format Prometheus",
+    tags=["supervision"],
+    response_class=PlainTextResponse,
+    responses=AMONT,
+)
+def metriques():
+    # La gauge est recalculée à chaque appel à partir de l'état réel dans Docker.
+    par_etat = {"running": 0, "exited": 0}
+    for conteneur in docker_client.lister_geres():
+        par_etat[conteneur["state"]] = par_etat.get(conteneur["state"], 0) + 1
+    lignes = [
+        "# HELP adminapi_containers Nombre de conteneurs gérés, par état.",
+        "# TYPE adminapi_containers gauge",
+        *(f'adminapi_containers{{state="{etat}"}} {n}' for etat, n in sorted(par_etat.items())),
+        "# HELP adminapi_remediations_total Redémarrages déclenchés par une alerte.",
+        "# TYPE adminapi_remediations_total counter",
+        f"adminapi_remediations_total {remediations}",
+    ]
+    return "\n".join(lignes) + "\n"
 
 
 @app.get(
@@ -208,6 +236,7 @@ def supprimer(identifiant: str):
     responses={
         401: {"description": "Secret de webhook absent ou faux"},
         404: {"description": INCONNU},
+        **AMONT,
     },
 )
 def recevoir_alerte(alerte: Alerte):
@@ -222,6 +251,8 @@ def recevoir_alerte(alerte: Alerte):
     except DejaDansCetEtat:
         # Redémarré entre la lecture et l'action (deux alertes simultanées) : rien à faire.
         return {"detail": f"{conteneur['name']} tourne déjà, rien à faire"}
+    global remediations
+    remediations += 1  # seulement quand un redémarrage a réellement eu lieu
     journal.info("Auto-remédiation : %s redémarré", conteneur["name"])
     inventorier(conteneur["name"], lambda: netbox_client.declarer(conteneur["name"], "active"))
     return {"detail": f"{conteneur['name']} redémarré"}

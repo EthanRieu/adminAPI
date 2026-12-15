@@ -18,7 +18,8 @@ class DockerIndisponible(Exception):
 
 def _url(chemin):
     # Lu à chaque appel : la variable peut changer entre le développement et le conteneur.
-    base = os.environ.get("DOCKER_API_URL", "http://127.0.0.1:2375").rstrip("/")
+    # Sans valeur par défaut : aucune adresse en dur, tout vient de l'environnement.
+    base = os.environ["DOCKER_API_URL"].rstrip("/")
     return base + chemin
 
 
